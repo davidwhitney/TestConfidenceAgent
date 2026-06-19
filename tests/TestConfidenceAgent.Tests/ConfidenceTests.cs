@@ -24,28 +24,39 @@ public sealed class ConfidenceCalculatorTests
         };
 
     [Fact]
-    public void Blends_signals_with_documented_weights()
+    public void Confidence_is_mutation_score_times_coverage()
     {
-        // mutation 80 (8killed/2survived), coverage 80, passRate 100, suite inclusion 100 (1/1)
+        // mutation 80 (8 killed / 2 survived) × coverage 80% = 64
         var p = Project(10, 10, 80, new MutationCounts { Killed = 8, Survived = 2 },
             new TestSuiteResult { Name = "Unit", Status = StageStatus.Succeeded, TotalTests = 10, PassedTests = 10 });
 
         var score = ConfidenceCalculator.ForProject(p);
 
-        // 0.5*80 + 0.2*80 + 0.15*100 + 0.15*100 = 40+16+15+15 = 86
-        Assert.Equal(86, score.Overall);
+        Assert.Equal(64, score.Overall);
         Assert.Equal("B", score.Grade);
-        Assert.Equal(4, score.Components.Count);
+        Assert.True(score.IsRated);
     }
 
     [Fact]
-    public void Renormalises_when_signals_missing()
+    public void Low_coverage_caps_the_grade_even_with_perfect_mutation()
     {
-        // Only mutation present → score equals the mutation score.
-        var p = Project(0, 0, null, new MutationCounts { Killed = 6, Survived = 4 });
+        // 100% mutation on a 10%-covered sliver → only 10% effective → grade F.
+        var p = Project(5, 5, 10, new MutationCounts { Killed = 10, Survived = 0 });
         var score = ConfidenceCalculator.ForProject(p);
-        Assert.Equal(60, score.Overall);
-        Assert.Single(score.Components);
+
+        Assert.Equal(10, score.Overall);
+        Assert.Equal("F", score.Grade);
+    }
+
+    [Fact]
+    public void No_coverage_data_means_unrated()
+    {
+        var p = Project(10, 10, coverage: null, new MutationCounts { Killed = 9, Survived = 1 });
+        var score = ConfidenceCalculator.ForProject(p);
+
+        Assert.False(score.IsRated);
+        Assert.Equal("Unrated", score.Grade);
+        Assert.Contains(score.Flags, f => f.Contains("Coverage not measured"));
     }
 
     [Fact]
@@ -61,11 +72,10 @@ public sealed class ConfidenceCalculatorTests
 
         var score = ConfidenceCalculator.ForProject(p);
 
+        Assert.Equal(25, score.Overall); // 50% mutation × 50% coverage
         var flag = Assert.Single(score.Flags);
         Assert.Contains("Integration", flag);
         Assert.Contains("excluded from mutation", flag);
-        // Suite inclusion is 1/2 = 50.
-        Assert.Contains(score.Components, c => c.Name == "Suite inclusion" && c.Value == 50);
     }
 }
 

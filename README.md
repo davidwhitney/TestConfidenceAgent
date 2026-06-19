@@ -28,7 +28,7 @@ rather than things a model would fix.
 - 🌳 **Isolated instrumentation** — every project is mutated in its own `git worktree`, which is **cleaned up automatically** after the run.
 - ⚙️ **Deterministic Stryker setup** — tool manifest, a current `dotnet-stryker` (forced from nuget.org so private feeds don't break it), and `stryker-config.json` are all generated procedurally.
 - 🚀 **Restore preflight** — a cheap `dotnet restore` probe skips repos whose NuGet feed is unreachable in seconds, instead of letting Stryker burn the full timeout.
-- 🏅 **Confidence scorecard** — a composite 0–100 grade per project blending mutation score, line coverage, test pass rate, and how many suites had to be excluded.
+- 🏅 **Confidence scorecard** — a coverage-gated 0–100 grade per project: `mutation score × line coverage`, so a strong suite over a thin slice of code can't earn a good grade.
 - 📊 **Rolled-up HTML report** — one self-contained file with the scorecard, raw coverage, per-suite breakdown, exclusion flags, and per-source-project mutation scores.
 - ♻️ **Report-only mode** — re-render the report from an existing output directory without re-running anything, so you can iterate on the report after long runs.
 - 🎯 **Glob scoping** — every command can be narrowed to a subset of repositories with standard glob patterns.
@@ -37,18 +37,29 @@ rather than things a model would fix.
 
 ## The confidence scorecard
 
-Each project gets a composite **confidence** rating (0–100 + letter grade) that blends the
-signals the tool collects, so a single number reflects how much you can trust the suite:
+Each project gets a **confidence** rating (0–100 + letter grade). Because the goal is a
+*confidence* number — not just a test-quality number — the score is **coverage-gated**:
 
-| Signal | Weight | Why |
+```
+confidence = mutation score % × line coverage %
+```
+
+This is the share of the codebase that is **both exercised by tests and resistant to
+mutation**. Killing every mutant on a 10%-covered sliver gives `100 × 10% = 10` (an F),
+not an A — low coverage drags the grade down hard no matter how good the covered tests are.
+
+| Grade | Effective coverage | Roughly |
 | --- | --- | --- |
-| Mutation score | 50% | The strongest evidence that tests actually catch bugs. |
-| Line coverage | 20% | How much code the tests touch at all. |
-| Test pass rate | 15% | Health of the suite as it stands. |
-| Suite inclusion | 15% | How much could be mutated vs. excluded because of failing/infra suites. |
+| A | ≥ 80 | ~90% coverage × ~90% mutation |
+| B | ≥ 60 | ~85% × ~70% |
+| C | ≥ 40 | ~70% × ~57% |
+| D | ≥ 25 | |
+| F | < 25 | |
 
-Weights are renormalised over whatever signals are available (a repo with no coverage data
-still scores fairly), and the report shows the full breakdown plus any exclusions — e.g.
+Coverage is **required** for a grade: a project whose coverage was never measured is marked
+**Unrated** rather than scored leniently (enable `AddCoverletCollector`, on by default, so the
+baseline collects it). Mutation score and line coverage are shown as separate components, and
+test pass rate plus any exclusions appear alongside the score — e.g.
 *"Excluded 'Service.Tests.Integration': baseline failing (1 failed) — excluded from mutation"* —
 so you can see exactly where failing tests left a confidence gap.
 
