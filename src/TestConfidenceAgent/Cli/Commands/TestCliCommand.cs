@@ -14,7 +14,7 @@ public sealed class TestCliCommand(DetectAndExecuteTestsCommand command, IAnsiCo
 
     protected override async Task<int> ExecuteAsync(CommandContext context, PipelineSettings settings, CancellationToken cancellationToken)
     {
-        settings.ApplyParallelism(_options);
+        settings.ApplyOverrides(_options);
         var progress = new AnsiProgressReporter(console);
         await command.ExecuteAsync(new DetectAndExecuteTestsRequest
         {

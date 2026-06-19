@@ -23,7 +23,7 @@ public sealed class EvaluateCliCommand(EvaluateCommand command, IAnsiConsole con
 
     protected override async Task<int> ExecuteAsync(CommandContext context, EvaluateSettings settings, CancellationToken cancellationToken)
     {
-        settings.ApplyParallelism(_options);
+        settings.ApplyOverrides(_options);
         var progress = new AnsiProgressReporter(console);
 
         var result = await command.ExecuteAsync(new EvaluateRequest

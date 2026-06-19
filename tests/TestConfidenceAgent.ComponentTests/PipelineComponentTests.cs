@@ -60,14 +60,42 @@ public sealed class PipelineComponentTests
         Assert.Contains("75%", html);
         Assert.Contains("Demo", html);
 
-        // 5. The toolchain was actually driven (git worktree, dotnet test, stryker).
-        Assert.Contains(runner.Invocations, i => i.FileName == "git" && i.Arguments.Contains("worktree"));
+        // 5. The toolchain was actually driven (dotnet test, stryker).
         Assert.Contains(runner.Invocations, i => i.FileName == "dotnet" && i.Arguments.Contains("test"));
         Assert.Contains(runner.Invocations, i => i.FileName == "dotnet" && i.Arguments.Contains("stryker"));
 
-        // 6. The worktree is cleaned up after the run (not left polluting the disk).
+        // 6. By default no git worktree is used — instrumentation runs in place on the checkout —
+        //    so no worktree is ever created or left polluting the disk.
+        Assert.DoesNotContain(runner.Invocations, i => i.FileName == "git" && i.Arguments.Contains("worktree"));
+        Assert.False(Directory.Exists(Path.Combine(output, "repos", "Demo", "worktree")));
+        Assert.True(project.Instrumentation!.InPlace);
+    }
+
+    [Fact]
+    public async Task Worktree_mode_isolates_and_cleans_up_when_enabled()
+    {
+        var root = Fixtures.NewTempDir();
+        var output = Fixtures.NewTempDir();
+        Fixtures.CreateDotNetRepo(root, "Demo");
+
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["TestConfidenceAgent:UseWorktree"] = "true",
+        }).Build();
+        var runner = new SimulatedToolchainProcessRunner();
+        var services = new ServiceCollection();
+        services.AddTestConfidenceAgent(configuration);
+        services.AddSingleton<IProcessRunner>(runner);
+        var sp = services.BuildServiceProvider();
+
+        var result = await sp.GetRequiredService<EvaluateCommand>().ExecuteAsync(
+            new EvaluateRequest { RootPath = root, OutputPath = output }, new NullProgressReporter());
+
+        // With the worktree opted in: it is created, then removed afterwards.
+        Assert.Contains(runner.Invocations, i => i.FileName == "git" && i.Arguments.Contains("worktree"));
         Assert.Contains(runner.Invocations, i => i.FileName == "git" && i.Arguments.Contains("remove"));
         Assert.False(Directory.Exists(Path.Combine(output, "repos", "Demo", "worktree")));
+        Assert.Equal(75, result.MutationScore);
     }
 
     [Fact]

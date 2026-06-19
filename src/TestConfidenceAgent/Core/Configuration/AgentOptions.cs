@@ -21,7 +21,21 @@ public sealed class AgentOptions
     public List<string> ExcludeGlobs { get; set; } =
         ["**/bin/**", "**/obj/**", "**/node_modules/**"];
 
-    /// <summary>Keep git worktrees after a run instead of cleaning them up (useful for debugging).</summary>
+    /// <summary>
+    /// Run instrumentation and mutation inside an isolated git <c>worktree</c> instead of the
+    /// repository checkout. <b>Off by default</b>: a fresh worktree omits uncommitted/generated
+    /// files (build-time codegen, local config) that some builds depend on, which makes builds
+    /// fail in the worktree that succeed in place. By default the tool therefore operates on the
+    /// real checkout and cleans up its own scaffolding afterwards. Enable this for full isolation
+    /// when the repositories build cleanly from a pristine checkout.
+    /// </summary>
+    public bool UseWorktree { get; set; }
+
+    /// <summary>
+    /// Keep instrumentation artifacts after a run instead of cleaning them up (useful for
+    /// debugging). Applies both to git worktrees (when <see cref="UseWorktree"/> is on) and to
+    /// the in-place scaffolding (Stryker config/output, injected coverlet references) otherwise.
+    /// </summary>
     public bool KeepWorktrees { get; set; }
 
     /// <summary>

@@ -5,6 +5,7 @@ using TestConfidenceAgent.Core.Discovery;
 using TestConfidenceAgent.Core.Reporting;
 using TestConfidenceAgent.Core.Reporting.Models;
 using TestConfidenceAgent.Core.Stryker;
+using TestConfidenceAgent.Core.Testing;
 using TestConfidenceAgent.Core.Worktree;
 
 namespace TestConfidenceAgent.Core.Commands;
@@ -21,6 +22,7 @@ public sealed class ExecuteMutantsCommand(
     StrykerRunner strykerRunner,
     StrykerReportParser reportParser,
     GitWorktreeManager worktreeManager,
+    CoverletInjector coverletInjector,
     IOptions<AgentOptions> options) : ICommand<ExecuteMutantsRequest, IReadOnlyList<RepoResult>>
 {
     private readonly AgentOptions _options = options.Value;
@@ -43,7 +45,7 @@ public sealed class ExecuteMutantsCommand(
             var repoResult = store.Load(repo);
             var worktreePath = Path.Combine(layout.RepoDirectory(repo.Slug), "worktree");
 
-            if (!Directory.Exists(worktreePath))
+            if (_options.UseWorktree && !Directory.Exists(worktreePath))
             {
                 progress.Warn($"{repo.RelativePath}: no worktree found — run instrument first");
             }
@@ -77,16 +79,99 @@ public sealed class ExecuteMutantsCommand(
 
             store.Save(repoResult);
 
-            // Results have been collected into the output folder; the worktree is no longer
-            // needed. Remove it (and prune git's bookkeeping) unless the user opted to keep it.
-            if (Directory.Exists(worktreePath) && !_options.KeepWorktrees)
+            // Results have been collected into the output folder, so the instrumentation
+            // artifacts are no longer needed. Tidy up unless the user opted to keep them.
+            if (!_options.KeepWorktrees)
             {
-                await worktreeManager.RemoveAsync(repo.Path, worktreePath, progress, cancellationToken);
-                progress.Info($"  Cleaned up worktree for {repo.RelativePath}");
+                if (Directory.Exists(worktreePath))
+                {
+                    await worktreeManager.RemoveAsync(repo.Path, worktreePath, progress, cancellationToken);
+                    progress.Info($"  Cleaned up worktree for {repo.RelativePath}");
+                }
+                else
+                {
+                    CleanUpInPlace(repo, repoResult, progress);
+                }
             }
 
             return repoResult;
         }, cancellationToken);
+    }
+
+    /// <summary>
+    /// Undo the in-place scaffolding so the developer's checkout is left as we found it: revert
+    /// the injected coverlet references, delete the files we created (tool manifest, stryker
+    /// config), and remove every StrykerOutput folder Stryker left behind. All best-effort — we
+    /// only touch artifacts we recorded creating, never the user's own files.
+    /// </summary>
+    private void CleanUpInPlace(DiscoveredRepository repo, RepoResult repoResult, IProgressReporter progress)
+    {
+        var instrumentations = repoResult.Projects
+            .Select(p => p.Instrumentation)
+            .Where(i => i is { InPlace: true })
+            .ToList();
+        if (instrumentations.Count == 0)
+        {
+            return;
+        }
+
+        // Revert injected coverlet.collector references (surgically removes only what we added).
+        var revertFiles = instrumentations.SelectMany(i => i!.RevertProjectFiles).Distinct().ToList();
+        if (revertFiles.Count > 0)
+        {
+            coverletInjector.Revert(revertFiles);
+        }
+
+        // Delete the scaffolding files we created.
+        foreach (var file in instrumentations.SelectMany(i => i!.CleanupFiles).Distinct())
+        {
+            TryDeleteFile(file);
+        }
+
+        // Remove an empty .config directory left by a tool manifest we created.
+        var configDir = Path.Combine(repo.Path, ".config");
+        if (Directory.Exists(configDir) && !Directory.EnumerateFileSystemEntries(configDir).Any())
+        {
+            TryDeleteDirectory(configDir);
+        }
+
+        // Remove Stryker's working/output folders from the checkout.
+        foreach (var strykerOutput in SafeEnumerateDirectories(repo.Path, "StrykerOutput"))
+        {
+            TryDeleteDirectory(strykerOutput);
+        }
+
+        progress.Info($"  Cleaned up in-place instrumentation for {repo.RelativePath}");
+    }
+
+    private static IEnumerable<string> SafeEnumerateDirectories(string root, string name)
+    {
+        try
+        {
+            return Directory.EnumerateDirectories(root, name, SearchOption.AllDirectories).ToList();
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch { /* best-effort */ }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
+        }
+        catch { /* best-effort */ }
     }
 
     private async Task<MutationResult> RunMutationsAsync(

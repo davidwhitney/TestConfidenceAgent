@@ -106,11 +106,11 @@ public sealed class InstrumentCommand(
                 repoResult = store.Upsert(repoResult, project, p => p with { Instrumentation = instrumentation });
 
                 // Best-effort: if the baseline produced no coverage (e.g. the repo didn't reference
-                // coverlet.collector), measure it now in the coverlet-injected worktree. This never
-                // affects the authoritative green/red baseline — coverlet records coverage for the
-                // tests that run regardless of pass/fail — so worktree quirks can't corrupt results.
+                // coverlet.collector), measure it now in the coverlet-injected working tree. This
+                // never affects the authoritative green/red baseline — coverlet records coverage for
+                // the tests that run regardless of pass/fail — so it can't corrupt results.
                 if (_options.AddCoverletCollector
-                    && instrumentation is { WorktreeCreated: true, WorktreePath: not null }
+                    && instrumentation is { Status: StageStatus.Succeeded, WorktreePath: not null }
                     && GetBaseline(repoResult, project)?.Coverage is null)
                 {
                     var coverage = await MeasureCoverageAsync(
@@ -150,35 +150,57 @@ public sealed class InstrumentCommand(
         IProgressReporter progress,
         CancellationToken cancellationToken)
     {
-        // Create an isolated worktree so we never mutate the developer's checkout.
-        var worktreePath = Path.Combine(layout.RepoDirectory(repo.Slug), "worktree");
-        var handle = await worktreeManager.CreateAsync(repo.Path, worktreePath, progress, cancellationToken);
+        // By default operate in place on the real checkout — a fresh worktree omits
+        // uncommitted/generated files some builds need. Opt into an isolated worktree
+        // with UseWorktree; if that creation fails we still fall back to in place.
+        string workPath;
+        bool worktreeCreated;
+        if (_options.UseWorktree)
+        {
+            var worktreePath = Path.Combine(layout.RepoDirectory(repo.Slug), "worktree");
+            var handle = await worktreeManager.CreateAsync(repo.Path, worktreePath, progress, cancellationToken);
+            workPath = handle.Path;
+            worktreeCreated = handle.Created;
+        }
+        else
+        {
+            workPath = repo.Path;
+            worktreeCreated = false;
+        }
+
+        var inPlace = !worktreeCreated;
 
         // Deterministic scaffolding first.
-        var scaffold = await strykerRunner.ScaffoldDotNetAsync(handle.Path, progress, cancellationToken);
+        var scaffold = await strykerRunner.ScaffoldDotNetAsync(workPath, progress, cancellationToken);
 
         if (scaffold.Success)
         {
             var steps = scaffold.Steps.ToList();
+            var revertFiles = new List<string>();
 
-            // Inject coverlet.collector into the worktree's test projects so the baseline run
-            // produces coverage by default (only edits the disposable worktree).
+            // Inject coverlet.collector into the test projects so the baseline run produces
+            // coverage by default. In worktree mode these edits are thrown away with the worktree;
+            // in place we record them so the mutation phase can revert them afterwards.
             if (_options.AddCoverletCollector)
             {
-                var injected = coverletInjector.Ensure(handle.Path, _options.CoverletCollectorVersion);
-                if (injected.Count > 0)
+                var injected = coverletInjector.Ensure(workPath, _options.CoverletCollectorVersion);
+                if (injected.ProjectNames.Count > 0)
                 {
-                    steps.Add($"Injected coverlet.collector into {injected.Count} test project(s) for baseline coverage");
-                    progress.Info($"  Added coverlet.collector to: {string.Join(", ", injected)}");
+                    steps.Add($"Injected coverlet.collector into {injected.ProjectNames.Count} test project(s) for baseline coverage");
+                    progress.Info($"  Added coverlet.collector to: {string.Join(", ", injected.ProjectNames)}");
+                    revertFiles.AddRange(injected.ModifiedFiles);
                 }
             }
 
-            progress.Success($"  Scaffolded deterministically ({steps.Count} steps)");
+            progress.Success($"  Scaffolded deterministically ({steps.Count} steps){(inPlace ? " in place" : "")}");
             return new InstrumentationResult
             {
                 Status = StageStatus.Succeeded,
-                WorktreeCreated = handle.Created,
-                WorktreePath = handle.Path,
+                WorktreeCreated = worktreeCreated,
+                InPlace = inPlace,
+                WorktreePath = workPath,
+                CleanupFiles = inPlace ? scaffold.CreatedFiles : [],
+                RevertProjectFiles = inPlace ? revertFiles : [],
                 DeterministicSteps = steps,
             };
         }
@@ -187,8 +209,10 @@ public sealed class InstrumentCommand(
         return new InstrumentationResult
         {
             Status = StageStatus.Failed,
-            WorktreeCreated = handle.Created,
-            WorktreePath = handle.Path,
+            WorktreeCreated = worktreeCreated,
+            InPlace = inPlace,
+            WorktreePath = workPath,
+            CleanupFiles = inPlace ? scaffold.CreatedFiles : [],
             DeterministicSteps = scaffold.Steps,
             Message = scaffold.Message,
         };

@@ -56,12 +56,20 @@ public class PipelineSettings : BaseSettings
     [Description("Skip repositories/projects whose result is already in the output dir, to resume an interrupted run.")]
     public bool Resume { get; init; }
 
-    /// <summary>Apply the parallelism override (if supplied) onto the shared options instance.</summary>
-    public void ApplyParallelism(AgentOptions options)
+    [CommandOption("--worktree")]
+    [Description("Instrument and mutate inside an isolated git worktree instead of the repo checkout. Off by default — a fresh worktree can miss uncommitted/generated files some builds need.")]
+    public bool Worktree { get; init; }
+
+    /// <summary>Apply CLI overrides (parallelism, worktree) onto the shared options instance.</summary>
+    public void ApplyOverrides(AgentOptions options)
     {
         if (Parallelism is > 0)
         {
             options.MaxParallelism = Parallelism.Value;
+        }
+        if (Worktree)
+        {
+            options.UseWorktree = true;
         }
     }
 }

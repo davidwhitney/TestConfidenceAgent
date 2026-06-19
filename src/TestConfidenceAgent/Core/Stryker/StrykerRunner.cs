@@ -12,6 +12,11 @@ public sealed record StrykerScaffoldResult
 {
     public required bool Success { get; init; }
     public required IReadOnlyList<string> Steps { get; init; }
+
+    /// <summary>Files this scaffolding newly created (tool manifest, stryker-config.json).
+    /// Safe to delete on in-place cleanup because they did not exist beforehand.</summary>
+    public IReadOnlyList<string> CreatedFiles { get; init; } = [];
+
     public string? Message { get; init; }
 }
 
@@ -41,6 +46,7 @@ public sealed class StrykerRunner(IProcessRunner processRunner, IOptions<AgentOp
         CancellationToken cancellationToken = default)
     {
         var steps = new List<string>();
+        var createdFiles = new List<string>();
 
         // 1. Ensure a local tool manifest exists. `dotnet new tool-manifest` may place it at
         //    .config/dotnet-tools.json or, on some SDKs, at the repository root — check both.
@@ -60,6 +66,14 @@ public sealed class StrykerRunner(IProcessRunner processRunner, IOptions<AgentOp
                 return Fail(steps, $"Failed to create tool manifest: {manifest.StandardError.Trim()}");
             }
             steps.Add("Created dotnet tool manifest");
+            // Re-resolve where the SDK actually wrote it (.config/ vs root) so cleanup targets the real file.
+            manifestPath = new[]
+                {
+                    Path.Combine(worktreePath, ".config", "dotnet-tools.json"),
+                    Path.Combine(worktreePath, "dotnet-tools.json"),
+                }
+                .FirstOrDefault(File.Exists) ?? manifestPath;
+            createdFiles.Add(manifestPath);
         }
         else
         {
@@ -98,13 +112,14 @@ public sealed class StrykerRunner(IProcessRunner processRunner, IOptions<AgentOp
         {
             WriteDefaultConfig(configPath);
             steps.Add("Wrote stryker-config.json (reporters: json, html, progress)");
+            createdFiles.Add(configPath);
         }
         else
         {
             steps.Add("stryker-config.json already present");
         }
 
-        return new StrykerScaffoldResult { Success = true, Steps = steps };
+        return new StrykerScaffoldResult { Success = true, Steps = steps, CreatedFiles = createdFiles };
     }
 
     /// <summary>
