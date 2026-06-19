@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/TestConfidenceAgent/TestConfidenceAgent.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/TestConfidenceAgent.ComponentTests/TestConfidenceAgent.ComponentTests.csproj" />
+    <Project Path="tests/TestConfidenceAgent.Tests/TestConfidenceAgent.Tests.csproj" />
+  </Folder>
+</Solution>
