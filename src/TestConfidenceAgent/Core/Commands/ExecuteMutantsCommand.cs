@@ -2,6 +2,7 @@ using Microsoft.Extensions.Options;
 using TestConfidenceAgent.Core.Abstractions;
 using TestConfidenceAgent.Core.Configuration;
 using TestConfidenceAgent.Core.Discovery;
+using TestConfidenceAgent.Core.Process;
 using TestConfidenceAgent.Core.Reporting;
 using TestConfidenceAgent.Core.Reporting.Models;
 using TestConfidenceAgent.Core.Stryker;
@@ -23,6 +24,7 @@ public sealed class ExecuteMutantsCommand(
     StrykerReportParser reportParser,
     GitWorktreeManager worktreeManager,
     CoverletInjector coverletInjector,
+    IProcessRunner processRunner,
     IOptions<AgentOptions> options) : ICommand<ExecuteMutantsRequest, IReadOnlyList<RepoResult>>
 {
     private readonly AgentOptions _options = options.Value;
@@ -50,6 +52,7 @@ public sealed class ExecuteMutantsCommand(
                 progress.Warn($"{repo.RelativePath}: no worktree found — run instrument first");
             }
 
+            var ranMutation = false;
             foreach (var project in repo.Projects.Where(p => p.Kind == ProjectKind.DotNet))
             {
                 // Resume: skip a project whose mutation result was already recorded.
@@ -60,6 +63,7 @@ public sealed class ExecuteMutantsCommand(
                     continue;
                 }
 
+                ranMutation = true;
                 progress.Step($"{repo.RelativePath} / {project.Name}");
                 var effectiveWorktree = Directory.Exists(worktreePath) ? worktreePath : repo.Path;
 
@@ -80,8 +84,10 @@ public sealed class ExecuteMutantsCommand(
             store.Save(repoResult);
 
             // Results have been collected into the output folder, so the instrumentation
-            // artifacts are no longer needed. Tidy up unless the user opted to keep them.
-            if (!_options.KeepWorktrees)
+            // artifacts are no longer needed. Tidy up unless the user opted to keep them — but
+            // only when we actually ran mutation this invocation (a fully-resumed repo was already
+            // cleaned up by the run that produced it, so re-cleaning would needlessly touch git).
+            if (!_options.KeepWorktrees && ranMutation)
             {
                 if (Directory.Exists(worktreePath))
                 {
@@ -90,7 +96,7 @@ public sealed class ExecuteMutantsCommand(
                 }
                 else
                 {
-                    CleanUpInPlace(repo, repoResult, progress);
+                    await CleanUpInPlaceAsync(repo, repoResult, progress, cancellationToken);
                 }
             }
 
@@ -99,12 +105,15 @@ public sealed class ExecuteMutantsCommand(
     }
 
     /// <summary>
-    /// Undo the in-place scaffolding so the developer's checkout is left as we found it: revert
-    /// the injected coverlet references, delete the files we created (tool manifest, stryker
-    /// config), and remove every StrykerOutput folder Stryker left behind. All best-effort — we
-    /// only touch artifacts we recorded creating, never the user's own files.
+    /// Undo the in-place scaffolding so the developer's checkout is left exactly as we found it.
+    /// For files we <b>edited</b> (a pre-existing tool manifest, coverlet-injected test projects)
+    /// we restore the original via <c>git checkout</c> when the file is tracked — exact bytes,
+    /// no XML reformatting — falling back to a surgical revert/delete for untracked files. Files
+    /// we <b>created</b> are deleted, along with any StrykerOutput folder. All best-effort: we
+    /// only touch artifacts we recorded, never the developer's other work.
     /// </summary>
-    private void CleanUpInPlace(DiscoveredRepository repo, RepoResult repoResult, IProgressReporter progress)
+    private async Task CleanUpInPlaceAsync(
+        DiscoveredRepository repo, RepoResult repoResult, IProgressReporter progress, CancellationToken ct)
     {
         var instrumentations = repoResult.Projects
             .Select(p => p.Instrumentation)
@@ -115,14 +124,23 @@ public sealed class ExecuteMutantsCommand(
             return;
         }
 
-        // Revert injected coverlet.collector references (surgically removes only what we added).
+        // Restore edited files. Prefer `git checkout` (restores exact original bytes for tracked
+        // files); for anything not tracked, fall back to the surgical coverlet revert.
         var revertFiles = instrumentations.SelectMany(i => i!.RevertProjectFiles).Distinct().ToList();
-        if (revertFiles.Count > 0)
+        var untracked = new List<string>();
+        foreach (var file in revertFiles)
         {
-            coverletInjector.Revert(revertFiles);
+            if (!await TryGitRestoreAsync(repo.Path, file, ct))
+            {
+                untracked.Add(file);
+            }
+        }
+        if (untracked.Count > 0)
+        {
+            coverletInjector.Revert(untracked);
         }
 
-        // Delete the scaffolding files we created.
+        // Delete the files we created (they did not exist before, so deletion restores the tree).
         foreach (var file in instrumentations.SelectMany(i => i!.CleanupFiles).Distinct())
         {
             TryDeleteFile(file);
@@ -142,6 +160,42 @@ public sealed class ExecuteMutantsCommand(
         }
 
         progress.Info($"  Cleaned up in-place instrumentation for {repo.RelativePath}");
+    }
+
+    /// <summary>
+    /// Restore a file to its committed state with <c>git checkout -- &lt;file&gt;</c>. Returns false
+    /// if the file isn't tracked (so the caller can fall back), true if git restored it. Skips the
+    /// restore when the file already matches HEAD, to avoid clobbering nothing.
+    /// </summary>
+    private async Task<bool> TryGitRestoreAsync(string repoPath, string file, CancellationToken ct)
+    {
+        try
+        {
+            var tracked = await processRunner.RunAsync(new ProcessRequest
+            {
+                FileName = "git",
+                Arguments = ["ls-files", "--error-unmatch", file],
+                WorkingDirectory = repoPath,
+                Timeout = TimeSpan.FromSeconds(30),
+            }, _ => { }, ct);
+            if (!tracked.Success)
+            {
+                return false; // not tracked — caller handles it
+            }
+
+            var restore = await processRunner.RunAsync(new ProcessRequest
+            {
+                FileName = "git",
+                Arguments = ["checkout", "--", file],
+                WorkingDirectory = repoPath,
+                Timeout = TimeSpan.FromSeconds(30),
+            }, _ => { }, ct);
+            return restore.Success;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static IEnumerable<string> SafeEnumerateDirectories(string root, string name)
@@ -228,7 +282,7 @@ public sealed class ExecuteMutantsCommand(
             }
         }
 
-        progress.Info($"  Mutating {plan.SourceProjects.Count} source project(s) with " +
+        progress.Info($"  Mutating {plan.Targets.Count} source project(s) with " +
                       $"{plan.GreenTestProjects.Count} green suite(s)");
 
         var perProject = new List<SourceMutationResult>();
@@ -236,11 +290,11 @@ public sealed class ExecuteMutantsCommand(
         double totalSeconds = 0;
         string? representativeReport = null;
 
-        foreach (var source in plan.SourceProjects)
+        foreach (var target in plan.Targets)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var sourceName = Path.GetFileNameWithoutExtension(source);
-            var run = await strykerRunner.RunMutationAsync(plan, source, worktreePath, progress, cancellationToken);
+            var sourceName = Path.GetFileNameWithoutExtension(target.SourceProject);
+            var run = await strykerRunner.RunMutationAsync(target, worktreePath, progress, cancellationToken);
             totalSeconds += run.Duration.TotalSeconds;
 
             if (run.MutationReportPath is null || !File.Exists(run.MutationReportPath))
@@ -255,10 +309,22 @@ public sealed class ExecuteMutantsCommand(
                 continue;
             }
 
-            var collected = Path.Combine(layout.StrykerDirectory(slug), $"mutation-report.{sourceName}.json");
-            Directory.CreateDirectory(Path.GetDirectoryName(collected)!);
+            var strykerDir = layout.StrykerDirectory(slug);
+            Directory.CreateDirectory(strykerDir);
+
+            var collected = Path.Combine(strykerDir, $"mutation-report.{sourceName}.json");
             File.Copy(run.MutationReportPath, collected, overwrite: true);
             representativeReport ??= collected;
+
+            // Collect the browsable HTML report too, so the per-mutant detail is preserved as
+            // context even after the worktree / in-place StrykerOutput is cleaned up.
+            string? htmlRelative = null;
+            if (run.MutationHtmlReportPath is not null && File.Exists(run.MutationHtmlReportPath))
+            {
+                var collectedHtml = Path.Combine(strykerDir, $"mutation-report.{sourceName}.html");
+                File.Copy(run.MutationHtmlReportPath, collectedHtml, overwrite: true);
+                htmlRelative = Path.Combine("stryker", Path.GetFileName(collectedHtml));
+            }
 
             var counts = reportParser.Parse(collected);
             aggregate = Add(aggregate, counts);
@@ -270,6 +336,7 @@ public sealed class ExecuteMutantsCommand(
                 Status = StageStatus.Succeeded,
                 Counts = counts,
                 ReportFile = Path.Combine("stryker", Path.GetFileName(collected)),
+                HtmlReportFile = htmlRelative,
             });
         }
 

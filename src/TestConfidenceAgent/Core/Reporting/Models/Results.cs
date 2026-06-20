@@ -89,7 +89,13 @@ public sealed record SourceMutationResult
     public required string ProjectName { get; init; }
     public required StageStatus Status { get; init; }
     public MutationCounts Counts { get; init; } = new();
+
+    /// <summary>Collected machine-readable per-mutant report (mutation-report.&lt;project&gt;.json).</summary>
     public string? ReportFile { get; init; }
+
+    /// <summary>Collected browsable HTML report (mutation-report.&lt;project&gt;.html), when Stryker produced one.</summary>
+    public string? HtmlReportFile { get; init; }
+
     public string? Message { get; init; }
 }
 

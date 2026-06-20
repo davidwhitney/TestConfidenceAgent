@@ -176,7 +176,9 @@ public sealed class InstrumentCommand(
         if (scaffold.Success)
         {
             var steps = scaffold.Steps.ToList();
-            var revertFiles = new List<string>();
+            // Files to restore on in-place cleanup: any pre-existing file the scaffold edited
+            // (e.g. a tool manifest we added Stryker to) plus the coverlet-injected test projects.
+            var revertFiles = new List<string>(scaffold.ModifiedFiles);
 
             // Inject coverlet.collector into the test projects so the baseline run produces
             // coverage by default. In worktree mode these edits are thrown away with the worktree;

@@ -17,14 +17,24 @@ public sealed record StrykerScaffoldResult
     /// Safe to delete on in-place cleanup because they did not exist beforehand.</summary>
     public IReadOnlyList<string> CreatedFiles { get; init; } = [];
 
+    /// <summary>Pre-existing files this scaffolding edited (e.g. a tool manifest we added Stryker to).
+    /// On in-place cleanup these must be restored to their original content, not deleted.</summary>
+    public IReadOnlyList<string> ModifiedFiles { get; init; } = [];
+
     public string? Message { get; init; }
 }
 
-/// <summary>Result of a Stryker mutation run, including the located report file.</summary>
+/// <summary>Result of a Stryker mutation run, including the located report files.</summary>
 public sealed record StrykerRunResult
 {
     public required bool Success { get; init; }
+
+    /// <summary>The machine-readable per-mutant report (mutation-report.json).</summary>
     public string? MutationReportPath { get; init; }
+
+    /// <summary>The browsable HTML report Stryker emits alongside the JSON, when present.</summary>
+    public string? MutationHtmlReportPath { get; init; }
+
     public required string Output { get; init; }
     public required TimeSpan Duration { get; init; }
 }
@@ -47,6 +57,7 @@ public sealed class StrykerRunner(IProcessRunner processRunner, IOptions<AgentOp
     {
         var steps = new List<string>();
         var createdFiles = new List<string>();
+        var modifiedFiles = new List<string>();
 
         // 1. Ensure a local tool manifest exists. `dotnet new tool-manifest` may place it at
         //    .config/dotnet-tools.json or, on some SDKs, at the repository root — check both.
@@ -57,6 +68,14 @@ public sealed class StrykerRunner(IProcessRunner processRunner, IOptions<AgentOp
             }
             .FirstOrDefault(File.Exists)
             ?? Path.Combine(worktreePath, ".config", "dotnet-tools.json");
+        var manifestExisted = File.Exists(manifestPath);
+
+        // A pre-existing manifest is the developer's file — record it as modified so in-place
+        // cleanup restores it (we add a dotnet-stryker entry and `tool update` rewrites it).
+        if (manifestExisted)
+        {
+            modifiedFiles.Add(manifestPath);
+        }
 
         if (!File.Exists(manifestPath))
         {
@@ -119,19 +138,38 @@ public sealed class StrykerRunner(IProcessRunner processRunner, IOptions<AgentOp
             steps.Add("stryker-config.json already present");
         }
 
-        return new StrykerScaffoldResult { Success = true, Steps = steps, CreatedFiles = createdFiles };
+        return new StrykerScaffoldResult
+        {
+            Success = true,
+            Steps = steps,
+            CreatedFiles = createdFiles,
+            ModifiedFiles = modifiedFiles,
+        };
+    }
+
+    /// <summary>
+    /// One mutation target: a source project to mutate, paired with <b>only</b> the green test
+    /// projects that actually reference it. Pairing matters — handing Stryker a test project that
+    /// doesn't reference the project-under-test makes it fail with "could not find an assembly
+    /// reference to a mutable assembly", so each source must run with its own referencing suites.
+    /// </summary>
+    public sealed record StrykerTarget
+    {
+        public required string SourceProject { get; init; }
+        public required IReadOnlyList<string> TestProjects { get; init; }
     }
 
     /// <summary>
     /// A plan for mutating a worktree: which green (baseline-passing) test projects drive the
-    /// run, which source projects they cover (each mutated in turn), and which test projects
-    /// were excluded because their baseline was not green.
+    /// run, the per-source <see cref="Targets"/> (each source paired with its referencing suites),
+    /// and which test projects were excluded because their baseline was not green.
     /// </summary>
     public sealed record StrykerPlan
     {
         public required string WorkingDirectory { get; init; }
         public required IReadOnlyList<string> GreenTestProjects { get; init; }
         public required IReadOnlyList<string> SourceProjects { get; init; }
+        public required IReadOnlyList<StrykerTarget> Targets { get; init; }
         public required IReadOnlyList<string> ExcludedTestProjects { get; init; }
     }
 
@@ -220,29 +258,41 @@ public sealed class StrykerRunner(IProcessRunner processRunner, IOptions<AgentOp
             .Select(Path.GetFileNameWithoutExtension)
             .ToList();
 
-        var sources = green
-            .SelectMany(ProjectInspector.SourceReferences)
-            .GroupBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
-            .Select(g => g.First())
-            .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
+        // Map each source project to the green test projects that reference it. A source may be
+        // referenced by several suites; mutate it with exactly that set (ordered unit-first) so
+        // Stryker always gets a covering test and never an unrelated one.
+        var targets = green
+            .SelectMany(test => ProjectInspector.SourceReferences(test).Select(src => (test, src)))
+            .GroupBy(x => Path.GetFileName(x.src), StringComparer.OrdinalIgnoreCase)
+            .Select(g => new StrykerTarget
+            {
+                SourceProject = g.First().src,
+                TestProjects = OrderTestProjects(g.Select(x => x.test).Distinct().ToList()),
+            })
+            .OrderBy(t => Path.GetFileName(t.SourceProject), StringComparer.OrdinalIgnoreCase)
             .ToList();
+
+        var sources = targets.Select(t => t.SourceProject).ToList();
 
         return new StrykerPlan
         {
             WorkingDirectory = green.Count > 0 ? Path.GetDirectoryName(green[0])! : worktreePath,
             GreenTestProjects = green,
             SourceProjects = sources,
+            Targets = targets,
             ExcludedTestProjects = excluded!,
         };
     }
 
     /// <summary>
-    /// Run Stryker once, mutating a single source project while applying every green test
-    /// project (the working-directory test project plus the rest via <c>--test-project</c>).
+    /// Run Stryker once, mutating <paramref name="target"/>'s source project with exactly the
+    /// green test projects that reference it. All referencing suites are passed explicitly via
+    /// <c>--test-project</c> (none left implicit): this both restricts Stryker to covering suites
+    /// (avoiding "could not find a mutable assembly") and bypasses cwd auto-discovery (avoiding
+    /// "expected exactly one .csproj" when a repo has a stray/backup project beside the real one).
     /// </summary>
     public async Task<StrykerRunResult> RunMutationAsync(
-        StrykerPlan plan,
-        string sourceProjectPath,
+        StrykerTarget target,
         string worktreePath,
         IProgressReporter progress,
         CancellationToken cancellationToken = default)
@@ -250,25 +300,33 @@ public sealed class StrykerRunner(IProcessRunner processRunner, IOptions<AgentOp
         var args = new List<string>
         {
             "stryker", "--reporter", "json", "--reporter", "html", "--reporter", "progress",
-            "--project", Path.GetFileName(sourceProjectPath),
+            "--project", Path.GetFileName(target.SourceProject),
             // Cap Stryker's own test-runner concurrency so that, with several repos mutating at
             // once, total CPU use stays near the core count instead of oversubscribing.
             "--concurrency", _options.StrykerConcurrency.ToString(),
         };
 
-        // The working-directory test project is implicit; add the remaining green ones.
-        foreach (var testProject in plan.GreenTestProjects.Skip(1))
+        // Pass every referencing test project explicitly (absolute paths) so Stryker never has to
+        // auto-discover one from the working directory.
+        foreach (var testProject in target.TestProjects)
         {
             args.Add("--test-project");
             args.Add(testProject);
         }
 
-        progress.Info($"(cwd {Path.GetFileName(plan.WorkingDirectory)}) mutate {Path.GetFileName(sourceProjectPath)}");
+        // Run from a referencing test project's directory so solution/project resolution behaves
+        // as it does for the suites that already work.
+        var workingDirectory = target.TestProjects.Count > 0
+            ? Path.GetDirectoryName(target.TestProjects[0])!
+            : worktreePath;
+
+        progress.Info($"(cwd {Path.GetFileName(workingDirectory)}) mutate {Path.GetFileName(target.SourceProject)} " +
+                      $"with {target.TestProjects.Count} suite(s)");
         var result = await processRunner.RunAsync(new ProcessRequest
         {
             FileName = "dotnet",
             Arguments = args,
-            WorkingDirectory = plan.WorkingDirectory,
+            WorkingDirectory = workingDirectory,
             Timeout = _options.ProcessTimeout,
         }, line => progress.Info(line), cancellationToken);
 
@@ -277,6 +335,7 @@ public sealed class StrykerRunner(IProcessRunner processRunner, IOptions<AgentOp
         {
             Success = result.Success && report is not null,
             MutationReportPath = report,
+            MutationHtmlReportPath = LocateMutationHtmlReport(worktreePath),
             Output = result.CombinedOutput,
             Duration = result.Duration,
         };
@@ -310,6 +369,26 @@ public sealed class StrykerRunner(IProcessRunner processRunner, IOptions<AgentOp
 
         return Directory.EnumerateFiles(worktreePath, "mutation-report.json", SearchOption.AllDirectories)
             .Where(p => p.Contains("StrykerOutput", StringComparison.OrdinalIgnoreCase))
+            .Select(p => new FileInfo(p))
+            .OrderByDescending(f => f.LastWriteTimeUtc)
+            .FirstOrDefault()?.FullName;
+    }
+
+    /// <summary>
+    /// Find the most recent browsable HTML report Stryker emits (<c>mutation-report.html</c>, or
+    /// <c>mutation.html</c> on some versions) under a <c>StrykerOutput</c> folder. Collected
+    /// alongside the JSON so the per-mutant detail survives worktree/in-place cleanup as context.
+    /// </summary>
+    public static string? LocateMutationHtmlReport(string worktreePath)
+    {
+        if (!Directory.Exists(worktreePath))
+        {
+            return null;
+        }
+
+        return Directory.EnumerateFiles(worktreePath, "*.html", SearchOption.AllDirectories)
+            .Where(p => p.Contains("StrykerOutput", StringComparison.OrdinalIgnoreCase))
+            .Where(p => Path.GetFileName(p).Contains("mutation", StringComparison.OrdinalIgnoreCase))
             .Select(p => new FileInfo(p))
             .OrderByDescending(f => f.LastWriteTimeUtc)
             .FirstOrDefault()?.FullName;
