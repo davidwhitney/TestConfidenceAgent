@@ -65,6 +65,45 @@ public sealed class StrykerRunnerTests
 
         Assert.Equal(report, StrykerRunner.LocateMutationReport(worktree));
     }
+
+    [Fact]
+    public void Rejects_stale_report_from_an_earlier_run()
+    {
+        // A report left by a previous source project's run must NOT be collected by a later run
+        // that produced none — otherwise multi-source repos duplicate one project's score.
+        var worktree = TestFactory.NewTempDir();
+        var dir = Path.Combine(worktree, "ProjA.Tests", "StrykerOutput", "2026-01-01", "reports");
+        Directory.CreateDirectory(dir);
+        var stale = Path.Combine(dir, "mutation-report.json");
+        File.WriteAllText(stale, "{}");
+        File.SetLastWriteTimeUtc(stale, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+
+        // With a notBefore after the stale report's timestamp, nothing qualifies.
+        Assert.Null(StrykerRunner.LocateMutationReport(worktree, new DateTime(2026, 6, 1, 0, 0, 0, DateTimeKind.Utc)));
+        // Without the guard the old behaviour (newest wins) still finds it.
+        Assert.Equal(stale, StrykerRunner.LocateMutationReport(worktree));
+    }
+
+    [Fact]
+    public void Scopes_report_to_the_run_working_directory()
+    {
+        // Two source projects mutate in the same checkout; each report must be found under its own
+        // working directory, not whichever happens to be newest across the whole tree.
+        var worktree = TestFactory.NewTempDir();
+        string Report(string proj)
+        {
+            var d = Path.Combine(worktree, proj, "StrykerOutput", "2026-01-01", "reports");
+            Directory.CreateDirectory(d);
+            var p = Path.Combine(d, "mutation-report.json");
+            File.WriteAllText(p, $"{{\"proj\":\"{proj}\"}}");
+            return p;
+        }
+        var a = Report("ProjA.Tests");
+        var b = Report("ProjB.Tests");
+
+        Assert.Equal(a, StrykerRunner.LocateMutationReport(Path.Combine(worktree, "ProjA.Tests")));
+        Assert.Equal(b, StrykerRunner.LocateMutationReport(Path.Combine(worktree, "ProjB.Tests")));
+    }
 }
 
 public sealed class RepoResultStoreTests

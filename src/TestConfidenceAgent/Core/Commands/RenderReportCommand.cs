@@ -16,7 +16,12 @@ public sealed record RenderReportResult
 /// without any scanning, test execution or LLM, so it can be invoked standalone to
 /// iterate on the report after a long run.
 /// </summary>
-public sealed class RenderReportCommand(ReportAggregator aggregator, HtmlReportRenderer renderer) : ICommand<RenderReportRequest, RenderReportResult>
+public sealed class RenderReportCommand(
+    ReportAggregator aggregator,
+    HtmlReportRenderer renderer,
+    MutationExplorerRenderer explorerRenderer,
+    MutationAnalytics analytics,
+    MutantViewRenderer mutantViewRenderer) : ICommand<RenderReportRequest, RenderReportResult>
 {
     public Task<RenderReportResult> ExecuteAsync(
         RenderReportRequest request,
@@ -27,7 +32,40 @@ public sealed class RenderReportCommand(ReportAggregator aggregator, HtmlReportR
         progress.Step($"Rendering report from {layout.Root}");
 
         var report = aggregator.Aggregate(request.OutputPath);
-        var html = renderer.Render(report);
+
+        // Build the official merged mutation-testing-elements explorers (mutants.html).
+        var explorerSlugs = explorerRenderer.GenerateAll(layout, report);
+
+        // Load the collected mutants once, then render our custom per-repo view (mutants-view.html)
+        // and roll them up into the estate-level analytics. All from collected files — no re-runs.
+        var repoMutants = new List<RepoMutants>();
+        var customViewSlugs = new HashSet<string>();
+        foreach (var repo in report.Repositories)
+        {
+            var mutants = analytics.LoadRepo(layout, repo);
+            if (mutants is null || mutants.Total == 0)
+            {
+                continue;
+            }
+            repoMutants.Add(mutants);
+            File.WriteAllText(
+                Path.Combine(layout.StrykerDirectory(repo.Slug), "mutants-view.html"),
+                mutantViewRenderer.Render(mutants));
+            customViewSlugs.Add(repo.Slug);
+        }
+
+        var mutantSummary = analytics.Summarize(repoMutants);
+        if (customViewSlugs.Count > 0)
+        {
+            progress.Info($"Built {explorerSlugs.Count} Stryker explorer(s) + {customViewSlugs.Count} custom mutant view(s)");
+        }
+
+        var html = renderer.Render(report, new ReportExtras
+        {
+            ExplorerSlugs = explorerSlugs,
+            CustomViewSlugs = customViewSlugs,
+            MutantSummary = mutantSummary,
+        });
 
         Directory.CreateDirectory(layout.ReportDirectory);
         File.WriteAllText(layout.ReportFile, html);

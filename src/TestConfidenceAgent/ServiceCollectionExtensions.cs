@@ -44,6 +44,9 @@ public static class ServiceCollectionExtensions
         // Reporting.
         services.AddSingleton<ReportAggregator>();
         services.AddSingleton<HtmlReportRenderer>();
+        services.AddSingleton<MutationExplorerRenderer>();
+        services.AddSingleton<MutationAnalytics>();
+        services.AddSingleton<MutantViewRenderer>();
 
         // Commands (command pattern).
         services.AddSingleton<RepositoryIndexCommand>();

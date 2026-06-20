@@ -322,6 +322,13 @@ public sealed class StrykerRunner(IProcessRunner processRunner, IOptions<AgentOp
 
         progress.Info($"(cwd {Path.GetFileName(workingDirectory)}) mutate {Path.GetFileName(target.SourceProject)} " +
                       $"with {target.TestProjects.Count} suite(s)");
+
+        // Stamp the run's start so we only accept a report THIS run produced. Without this, a repo
+        // with several source projects would re-collect a previous project's report when the current
+        // run produced none — silently duplicating one project's score across all of them. A small
+        // tolerance absorbs filesystem/clock skew.
+        var notBefore = DateTime.UtcNow.AddSeconds(-5);
+
         var result = await processRunner.RunAsync(new ProcessRequest
         {
             FileName = "dotnet",
@@ -330,12 +337,18 @@ public sealed class StrykerRunner(IProcessRunner processRunner, IOptions<AgentOp
             Timeout = _options.ProcessTimeout,
         }, line => progress.Info(line), cancellationToken);
 
-        var report = LocateMutationReport(worktreePath);
+        // Scope the search to this run's working directory (where Stryker wrote StrykerOutput) and
+        // require the report to be newer than the run start — both guard against picking up a
+        // sibling source project's report when several are mutated in the same checkout.
+        var report = LocateMutationReport(workingDirectory, notBefore)
+            ?? LocateMutationReport(worktreePath, notBefore);
+        var htmlReport = LocateMutationHtmlReport(workingDirectory, notBefore)
+            ?? LocateMutationHtmlReport(worktreePath, notBefore);
         return new StrykerRunResult
         {
             Success = result.Success && report is not null,
             MutationReportPath = report,
-            MutationHtmlReportPath = LocateMutationHtmlReport(worktreePath),
+            MutationHtmlReportPath = htmlReport,
             Output = result.CombinedOutput,
             Duration = result.Duration,
         };
@@ -356,40 +369,37 @@ public sealed class StrykerRunner(IProcessRunner processRunner, IOptions<AgentOp
     }
 
     /// <summary>
-    /// Find the most recent mutation-report.json anywhere under the worktree. Stryker
-    /// writes it to a <c>StrykerOutput</c> folder relative to its working directory,
-    /// which — because we run from the test project directory — may be nested.
+    /// Find the most recent mutation-report.json under <paramref name="searchRoot"/>. Stryker
+    /// writes it to a <c>StrykerOutput</c> folder relative to its working directory, which —
+    /// because we run from the test project directory — may be nested. Pass <paramref name="notBefore"/>
+    /// to reject stale reports from an earlier source project's run in the same checkout.
     /// </summary>
-    public static string? LocateMutationReport(string worktreePath)
-    {
-        if (!Directory.Exists(worktreePath))
-        {
-            return null;
-        }
-
-        return Directory.EnumerateFiles(worktreePath, "mutation-report.json", SearchOption.AllDirectories)
-            .Where(p => p.Contains("StrykerOutput", StringComparison.OrdinalIgnoreCase))
-            .Select(p => new FileInfo(p))
-            .OrderByDescending(f => f.LastWriteTimeUtc)
-            .FirstOrDefault()?.FullName;
-    }
+    public static string? LocateMutationReport(string searchRoot, DateTime? notBefore = null) =>
+        LocateNewestReport(searchRoot, notBefore, "mutation-report.json",
+            name => name.Equals("mutation-report.json", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Find the most recent browsable HTML report Stryker emits (<c>mutation-report.html</c>, or
     /// <c>mutation.html</c> on some versions) under a <c>StrykerOutput</c> folder. Collected
     /// alongside the JSON so the per-mutant detail survives worktree/in-place cleanup as context.
     /// </summary>
-    public static string? LocateMutationHtmlReport(string worktreePath)
+    public static string? LocateMutationHtmlReport(string searchRoot, DateTime? notBefore = null) =>
+        LocateNewestReport(searchRoot, notBefore, "*.html",
+            name => name.Contains("mutation", StringComparison.OrdinalIgnoreCase));
+
+    private static string? LocateNewestReport(
+        string searchRoot, DateTime? notBefore, string pattern, Func<string, bool> nameMatch)
     {
-        if (!Directory.Exists(worktreePath))
+        if (!Directory.Exists(searchRoot))
         {
             return null;
         }
 
-        return Directory.EnumerateFiles(worktreePath, "*.html", SearchOption.AllDirectories)
+        return Directory.EnumerateFiles(searchRoot, pattern, SearchOption.AllDirectories)
             .Where(p => p.Contains("StrykerOutput", StringComparison.OrdinalIgnoreCase))
-            .Where(p => Path.GetFileName(p).Contains("mutation", StringComparison.OrdinalIgnoreCase))
+            .Where(p => nameMatch(Path.GetFileName(p)))
             .Select(p => new FileInfo(p))
+            .Where(f => notBefore is null || f.LastWriteTimeUtc >= notBefore.Value)
             .OrderByDescending(f => f.LastWriteTimeUtc)
             .FirstOrDefault()?.FullName;
     }

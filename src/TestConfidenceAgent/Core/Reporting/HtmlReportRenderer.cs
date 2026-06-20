@@ -4,6 +4,19 @@ using TestConfidenceAgent.Core.Reporting.Models;
 
 namespace TestConfidenceAgent.Core.Reporting;
 
+/// <summary>Optional extras the report can deep-link or surface, all derived from collected files.</summary>
+public sealed record ReportExtras
+{
+    /// <summary>Repos with an official merged mutation-testing-elements explorer (mutants.html).</summary>
+    public IReadOnlySet<string> ExplorerSlugs { get; init; } = new HashSet<string>();
+
+    /// <summary>Repos with our custom mutant view (mutants-view.html).</summary>
+    public IReadOnlySet<string> CustomViewSlugs { get; init; } = new HashSet<string>();
+
+    /// <summary>Estate-wide mutant rollup (by-type survivors + hotspots), or null to omit the section.</summary>
+    public EstateMutantSummary? MutantSummary { get; init; }
+}
+
 /// <summary>
 /// Renders a <see cref="RunReport"/> into a single self-contained HTML file (inline CSS,
 /// no external assets). Surfaces, per project: a composite confidence scorecard, baseline
@@ -12,8 +25,17 @@ namespace TestConfidenceAgent.Core.Reporting;
 /// </summary>
 public sealed class HtmlReportRenderer
 {
-    public string Render(RunReport report)
+    public string Render(RunReport report) => Render(report, new ReportExtras());
+
+    /// <summary>
+    /// Render the estate report. <see cref="ReportExtras"/> carries which repos have a unified
+    /// official explorer (<c>mutants.html</c>) and our custom view (<c>mutants-view.html</c>) to
+    /// deep-link, plus the estate-wide mutant analytics to surface.
+    /// </summary>
+    public string Render(RunReport report, ReportExtras extras)
     {
+        var explorerSlugs = extras.ExplorerSlugs;
+        var customViewSlugs = extras.CustomViewSlugs;
         var sb = new StringBuilder();
         var totals = report.Totals;
         var allProjects = report.Repositories.SelectMany(r => r.Projects).ToList();
@@ -50,6 +72,10 @@ public sealed class HtmlReportRenderer
         sb.Append("</section>");
 
         RenderEstateSummary(sb, entries);
+        if (extras.MutantSummary is { HasData: true } ms)
+        {
+            RenderMutantAnalytics(sb, ms);
+        }
 
         // Prominent flags: where failing tests prevented mutation runs.
         if (overall.Flags.Count > 0)
@@ -71,7 +97,18 @@ public sealed class HtmlReportRenderer
             {
                 if (lastRepo is not null) sb.Append("</section>");
                 sb.Append("<section class=\"repo\" id=\"").Append(entry.RepoAnchor).Append("\"><h2>")
-                  .Append(Enc(entry.RepoPath)).Append(" <a class=\"toplink\" href=\"#index\">↑ index</a></h2>");
+                  .Append(Enc(entry.RepoPath));
+                if (customViewSlugs.Contains(entry.Repo.Slug))
+                {
+                    sb.Append(" <a class=\"explorelink\" href=\"../repos/").Append(Uri.EscapeDataString(entry.Repo.Slug))
+                      .Append("/stryker/mutants-view.html\" target=\"_blank\">🔬 Mutants</a>");
+                }
+                if (explorerSlugs.Contains(entry.Repo.Slug))
+                {
+                    sb.Append(" <a class=\"explorelink alt\" href=\"../repos/").Append(Uri.EscapeDataString(entry.Repo.Slug))
+                      .Append("/stryker/mutants.html\" target=\"_blank\">Stryker report</a>");
+                }
+                sb.Append(" <a class=\"toplink\" href=\"#index\">↑ index</a></h2>");
                 lastRepo = entry.RepoPath;
             }
             RenderProject(sb, entry);
@@ -161,6 +198,42 @@ public sealed class HtmlReportRenderer
         }
 
         sb.Append("</section>");
+    }
+
+    // Estate-level mutant analytics: which mutator types survive most (what classes of bug the
+    // tests miss across the whole estate) and where survivors cluster — each hotspot deep-linked
+    // to that repo's custom mutant view.
+    private static void RenderMutantAnalytics(StringBuilder sb, EstateMutantSummary ms)
+    {
+        sb.Append("<section class=\"summary mutants\"><h2>Mutant analytics <span class=\"muted\">(")
+          .Append(ms.TotalSurvived).Append(" survived of ").Append(ms.TotalMutants).Append(" mutants)</span></h2>");
+
+        // Survived-by-mutator bar list (top 12 by survivor count).
+        var top = ms.ByMutator.Where(m => m.Survived > 0).Take(12).ToList();
+        var max = top.Count > 0 ? top.Max(m => m.Survived) : 1;
+        sb.Append("<div class=\"toplists\"><div><h3>Survived mutants by type</h3><div class=\"mutbars\">");
+        foreach (var m in top)
+        {
+            var pct = Math.Max(2, (int)Math.Round(100.0 * m.Survived / max));
+            var kr = m.Total > 0 ? Math.Round(100.0 * m.Killed / m.Total) : 0;
+            sb.Append("<div class=\"mutbar\"><div class=\"ml\">").Append(Enc(m.Name)).Append("</div>")
+              .Append("<div class=\"mtrack\"><div class=\"mfill\" style=\"width:").Append(pct).Append("%\"></div></div>")
+              .Append("<div class=\"mn\">").Append(m.Survived).Append(" <span class=\"muted\">/ ").Append(m.Total)
+              .Append(" (").Append(kr).Append("% killed)</span></div></div>");
+        }
+        sb.Append("</div></div>");
+
+        // Survivor hotspots (top 15 files), deep-linked to the repo's custom view.
+        sb.Append("<div><h3>Survived-mutant hotspots</h3><table class=\"mini\"><thead><tr>")
+          .Append("<th>Survived</th><th>File</th><th>Repository</th></tr></thead><tbody>");
+        foreach (var h in ms.Hotspots.Take(15))
+        {
+            sb.Append("<tr><td class=\"bad\"><b>").Append(h.Survived).Append("</b> <span class=\"muted\">/ ").Append(h.Total).Append("</span></td>")
+              .Append("<td><a href=\"../repos/").Append(Uri.EscapeDataString(h.Slug)).Append("/stryker/mutants-view.html\" target=\"_blank\">")
+              .Append(Enc(h.DisplayPath)).Append("</a></td>")
+              .Append("<td class=\"muted\">").Append(Enc(h.RepoPath)).Append("</td></tr>");
+        }
+        sb.Append("</tbody></table></div></div></section>");
     }
 
     private static string TopListItem(Entry e) =>
@@ -386,6 +459,15 @@ public sealed class HtmlReportRenderer
         .indextable .grade{font-size:.72rem;padding:.1rem .45rem}
         a{color:#0969da;text-decoration:none}a:hover{text-decoration:underline}
         .toplink{font-size:.72rem;font-weight:400;margin-left:.5rem}
+        .explorelink{font-size:.78rem;font-weight:600;margin-left:.5rem;background:#0969da;color:#fff;padding:.15rem .5rem;border-radius:5px}
+        .explorelink:hover{text-decoration:none;background:#0a5cc4}
+        .explorelink.alt{background:#6e7781}.explorelink.alt:hover{background:#57606a}
+        .mutbars{margin-top:.4rem}
+        .mutbar{display:grid;grid-template-columns:170px 1fr 150px;align-items:center;gap:.6rem;margin:.25rem 0;font-size:.82rem}
+        .mutbar .ml{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .mutbar .mtrack{background:#f0f0f0;border-radius:4px;height:.85rem;overflow:hidden}
+        .mutbar .mfill{background:#cf222e;height:100%}
+        .mutbar .mn{font-variant-numeric:tabular-nums;font-weight:600}
         footer{margin-top:2rem;color:#999;font-size:.78rem;text-align:center}
         """;
 }
