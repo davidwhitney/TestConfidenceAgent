@@ -183,6 +183,33 @@ public sealed class ExecuteMutantsCommand(
         IProgressReporter progress,
         CancellationToken cancellationToken)
     {
+        // Cheap pre-check first (file enumeration only): if there are no green test suites and so
+        // no source projects to mutate, mutation can't possibly produce a report. Skip it up front —
+        // before the dotnet restore preflight and any Stryker work — and record it as Skipped (not
+        // Failed): there is simply nothing to mutate, which is not a failure of the suite.
+        var plan = StrykerRunner.PlanRun(worktreePath, greenNames);
+
+        if (excludedSuites.Count > 0)
+        {
+            progress.Warn($"  Excluding {excludedSuites.Count} suite(s) with failing baselines from mutation: " +
+                          string.Join(", ", excludedSuites.Select(s => s.Name)));
+        }
+
+        if (plan.SourceProjects.Count == 0)
+        {
+            var reason = excludedSuites.Count > 0
+                ? "no green test suites (all baselines red/excluded) — nothing to mutate"
+                : "no tests / no green test suites to mutate";
+            progress.Info($"  Skipping mutation — {reason}");
+            return new MutationResult
+            {
+                Kind = ProjectKind.DotNet,
+                Status = StageStatus.Skipped,
+                ExcludedSuites = excludedSuites,
+                Message = $"Skipped: {reason}.",
+            };
+        }
+
         // Preflight: if the repo can't even restore (private feed unreachable/unauthorized), skip the
         // expensive Stryker run and flag it up front rather than burning the full process timeout.
         if (_options.RestorePreflight)
@@ -199,26 +226,6 @@ public sealed class ExecuteMutantsCommand(
                     Message = $"Skipped: dotnet restore failed before mutation: {why}",
                 };
             }
-        }
-
-        var plan = StrykerRunner.PlanRun(worktreePath, greenNames);
-
-        if (excludedSuites.Count > 0)
-        {
-            progress.Warn($"  Excluding {excludedSuites.Count} suite(s) with failing baselines from mutation: " +
-                          string.Join(", ", excludedSuites.Select(s => s.Name)));
-        }
-
-        if (plan.SourceProjects.Count == 0)
-        {
-            return new MutationResult
-            {
-                Kind = ProjectKind.DotNet,
-                Status = StageStatus.Failed,
-                UsedSuites = plan.GreenTestProjects.Select(Path.GetFileNameWithoutExtension).ToList()!,
-                ExcludedSuites = excludedSuites,
-                Message = "No green test suites/source projects available to mutate.",
-            };
         }
 
         progress.Info($"  Mutating {plan.SourceProjects.Count} source project(s) with " +
